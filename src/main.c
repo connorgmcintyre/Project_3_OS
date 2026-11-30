@@ -7,6 +7,7 @@
 #define MAX_ENTRIES 128
 #define MAX_NAME_LEN 64
 #define MAX_PATH_LEN 512
+#define MAX_FILE_SIZE 1024 // 1KB
 
 // Entry types
 #define TYPE_UNUSED 0
@@ -16,11 +17,12 @@
 //Single file or directory
 typedef struct {
     char name[MAX_NAME_LEN];
+    char data[MAX_FILE_SIZE];
     int type;
     int id;
     int parent_id;
     int size;
-}VFSEntry;
+} VFSEntry;
 
 // Virtual file system state
 VFSEntry vfs_table[MAX_ENTRIES];
@@ -29,11 +31,24 @@ int current_dir_id=0;
 //checks the name
 int find_entry_in_dir(int parent_id, const char *name) {
     for (int i=0; i<MAX_ENTRIES; i++) {
-        if (vfs_table[i].parent_id == parent_id && strcmp(name, vfs_table[i].name) == 0 && vfs_table[i].type != TYPE_UNUSED) {
+        if (i != 0 && vfs_table[i].type != TYPE_UNUSED &&
+            vfs_table[i].parent_id == parent_id &&
+            strcmp(name, vfs_table[i].name) == 0) {
             return i;
         }
     }
     return -1;
+}
+
+//sets up the root directory in slot 0 so it is never handed out
+void init_vfs(void) {
+    memset(vfs_table, 0, sizeof(vfs_table));
+    vfs_table[0].id = 0;
+    vfs_table[0].parent_id = 0;
+    vfs_table[0].type = TYPE_DIR;
+    strcpy(vfs_table[0].name, "/");
+    vfs_table[0].size = 0;
+    current_dir_id = 0;
 }
 
 //finds the first unused slot in the vfs table
@@ -55,7 +70,9 @@ bool is_valid_name(const char *name) {
         return false;
     }
     for (int i=0; name[i] != '\0'; i++) {
-        if (name[i] == '.') {
+        unsigned char c = (unsigned char)name[i];
+        // '/' is the path separator, quotes are argument delimiters
+        if (c == '/' || c == '"' || c == '\'' || !isprint(c)) {
             return false;
         }
     }
@@ -172,11 +189,98 @@ void cmd_cd(const char *path) {
     current_dir_id = target_dir;
 }
 
+// builds the absolute path of a directory into out
+void get_path(int dir_id, char *out, size_t out_size) {
+    if (dir_id == 0) {
+        snprintf(out, out_size, "/");
+        return;
+    }
+    // walk up to root, then print the chain in reverse
+    int chain[MAX_ENTRIES];
+    int depth = 0;
+    int id = dir_id;
+    while (id != 0 && depth < MAX_ENTRIES) {
+        chain[depth++] = id;
+        id = vfs_table[id].parent_id;
+    }
+
+    out[0] = '\0';
+    for (int i = depth - 1; i >= 0; i--) {
+        strncat(out, "/", out_size - strlen(out) - 1);
+        strncat(out, vfs_table[chain[i]].name, out_size - strlen(out) - 1);
+    }
+}
+
+void cmd_pwd(void) {
+    char out[MAX_PATH_LEN];
+    get_path(current_dir_id, out, sizeof(out));
+    printf("%s\n", out);
+}
+
+void cmd_write(const char *name, const char *data){
+    int i = find_entry_in_dir(current_dir_id, name);
+    if (i == -1) {
+        printf("Error: File '%s' not found.\n", name);
+        return;
+    } else if (vfs_table[i].type != TYPE_FILE){
+        printf("Error: '%s' is not a file.\n", name);
+        return;
+    }
+    if (strlen(data) >= MAX_FILE_SIZE) {
+        printf("Error: Data exceeds maximum file size.\n");
+        return;
+    }
+    memcpy(vfs_table[i].data, data, strlen(data) + 1);
+    vfs_table[i].size = strlen(vfs_table[i].data);
+    return;
+}
+
+void cmd_rm(const char *name){
+
+}
+
+#define MAX_ARGS 16
+
+// Splits line into arguments in place. Text inside "double" or 'single'
+// quotes is kept together (spaces included) and the quotes are removed.
+// Returns the argument count, or -1 on an unterminated quote / too many args.
+int parse_args(char *line, char *argv[], int max_args) {
+    int argc = 0;
+    char *src = line;
+    char *dst = line;
+
+    while (*src) {
+        while (*src == ' ' || *src == '\t') src++;
+        if (*src == '\0') break;
+        if (argc >= max_args) return -1;
+
+        argv[argc++] = dst;
+        while (*src && *src != ' ' && *src != '\t') {
+            if (*src == '"' || *src == '\'') {
+                char quote = *src++;
+                while (*src && *src != quote) {
+                    *dst++ = *src++;
+                }
+                if (*src != quote) return -1; // unterminated
+                src++; // skip closing quote
+            } else {
+                *dst++ = *src++;
+            }
+        }
+        if (*src) src++; // step past the separator
+        *dst++ = '\0';
+    }
+    return argc;
+}
+
 int main(void) {
+    init_vfs();
     int exit = 0;
     while (!exit){
         char command[256];
-        printf("vfs> ");
+        char prompt_path[MAX_PATH_LEN];
+        get_path(current_dir_id, prompt_path, sizeof(prompt_path));
+        printf("vfs:%s> ", prompt_path);
         if (fgets(command, sizeof(command), stdin) == NULL) {
             break;
         }
@@ -184,12 +288,18 @@ int main(void) {
         // Remove trailing newline
         command[strcspn(command, "\n")] = 0;
 
-        char *cmd = strtok(command, " ");
-        char *arg = strtok(NULL, " ");
-
-        if (cmd == NULL) {
+        char *argv[MAX_ARGS];
+        int argc = parse_args(command, argv, MAX_ARGS);
+        if (argc < 0) {
+            printf("Error: Unterminated quote or too many arguments.\n");
             continue;
         }
+        if (argc == 0) {
+            continue;
+        }
+
+        char *cmd = argv[0];
+        char *arg = (argc > 1) ? argv[1] : NULL;
 
         if (strcmp(cmd, "mkdir") == 0) {
             if (arg != NULL) {
@@ -209,10 +319,24 @@ int main(void) {
             if (arg != NULL) {
                 cmd_cd(arg);
             } else {
-                printf("Error: 'cd' requires a path argument.\n");
+                cmd_cd("/");
             }
         } else if (strcmp(cmd, "exit") == 0) {
             exit = 1;
+        } else if (strcmp(cmd, "pwd") == 0) {
+            cmd_pwd();
+        } else if (strcmp(cmd, "write") == 0) {
+            if (argc < 3) {
+                printf("Error: 'write' requires a name and data argument.\n");
+            } else {
+                // join any unquoted words back into a single data string
+                char data[MAX_FILE_SIZE + 1] = "";
+                for (int i = 2; i < argc; i++) {
+                    if (i > 2) strncat(data, " ", sizeof(data) - strlen(data) - 1);
+                    strncat(data, argv[i], sizeof(data) - strlen(data) - 1);
+                }
+                cmd_write(arg, data);
+            }
         } else {
             printf("Error: Unknown command '%s'.\n", cmd);
         }
