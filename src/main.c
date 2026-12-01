@@ -9,6 +9,8 @@
 #define MAX_PATH_LEN 512
 #define MAX_FILE_SIZE 1024 // 1KB
 
+#define SAVE_FILE "vfs.dat" //disc
+
 // Entry types
 #define TYPE_UNUSED 0
 #define TYPE_FILE   1
@@ -79,6 +81,32 @@ bool is_valid_name(const char *name) {
     return true;
 }
 
+void save_vfs(void){
+    FILE *fp = fopen(SAVE_FILE, "wb");
+    if (fp == NULL) {
+        printf("uh oh we can't save");
+        return;
+    }
+    fwrite (vfs_table, sizeof(VFSEntry), MAX_ENTRIES, fp);
+    fclose(fp);
+}
+
+bool load_vfs(void) {
+    FILE *fp = fopen(SAVE_FILE, "rb");
+    if (fp == NULL) {
+        return false; // first run, nothing saved yet
+    }
+    size_t count = fread(vfs_table, sizeof(VFSEntry), MAX_ENTRIES, fp);
+    fclose(fp);
+
+    // reject a truncated/old-format file or one without a valid root
+    if (count != MAX_ENTRIES || vfs_table[0].type != TYPE_DIR) {
+        return false;
+    }
+    current_dir_id = 0;
+    return true;
+}
+
 // 1. Create a directory in the current working directory
 void cmd_mkdir(const char *name) {
     if (!is_valid_name(name)) {
@@ -109,6 +137,8 @@ void cmd_touch(const char *name) {
     if (!is_valid_name(name)) {
         printf("Error: Invalid name\n");
         return;
+
+#
     }
     if (find_entry_in_dir(current_dir_id, name) != -1) {
         printf("Error: Name already exists\n");
@@ -293,7 +323,14 @@ void cmd_cp(const char *source, const char *destination){
 }
 
 void cmd_rm(const char *name){
+    int id = find_entry_in_dir(current_dir_id, name);
+    if(id == -1) {
+        printf("Error: File '%s' not found.\n", name);
+        return;
+    }
 
+    vfs_table[id].type = TYPE_UNUSED;
+    printf("% removed succesfully.\n", name);
 }
 
 #define MAX_ARGS 16
@@ -331,7 +368,9 @@ int parse_args(char *line, char *argv[], int max_args) {
 }
 
 int main(void) {
-    init_vfs();
+    if (!load_vfs()){
+        init_vfs();
+    }
     int exit = 0;
     while (!exit){
         char command[256];
@@ -406,9 +445,13 @@ int main(void) {
             } else {
                 cmd_cp(arg, argv[2]);
             }
+        } else if (strcmp(cmd, "clear") == 0) {
+            init_vfs();
+            printf("Disc cleared. \n");
         } else {
             printf("Error: Unknown command '%s'.\n", cmd);
         }
     }
+    save_vfs();
     return 0;
 }
