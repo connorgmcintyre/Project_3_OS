@@ -84,7 +84,7 @@ bool is_valid_name(const char *name) {
 void save_vfs(void){
     FILE *fp = fopen(SAVE_FILE, "wb");
     if (fp == NULL) {
-        printf("uh oh we can't save");
+        printf("uh oh we can't save \n");
         return;
     }
     fwrite (vfs_table, sizeof(VFSEntry), MAX_ENTRIES, fp);
@@ -138,7 +138,6 @@ void cmd_touch(const char *name) {
         printf("Error: Invalid name\n");
         return;
 
-#
     }
     if (find_entry_in_dir(current_dir_id, name) != -1) {
         printf("Error: Name already exists\n");
@@ -219,6 +218,87 @@ void cmd_cd(const char *path) {
     current_dir_id = target_dir;
 }
 
+// Resolves a relative or absolute path ("a/b", "../x", "/dir/file") to an
+// entry id. Every component except the last must be a directory.
+// Returns -1 if any part of the path doesn't exist.
+int resolve_path(const char *path) {
+    char path_copy[MAX_PATH_LEN];
+    strncpy(path_copy, path, MAX_PATH_LEN - 1);
+    path_copy[MAX_PATH_LEN - 1] = '\0';
+
+    int id = (path_copy[0] == '/') ? 0 : current_dir_id;
+    char *token = strtok(path_copy, "/");
+
+    while (token != NULL) {
+        if (vfs_table[id].type != TYPE_DIR) {
+            return -1; // tried to walk through a file
+        }
+        if (strcmp(token, "..") == 0) {
+            if (id != 0) {
+                id = vfs_table[id].parent_id;
+            }
+        } else if (strcmp(token, ".") != 0) {
+            id = find_entry_in_dir(id, token);
+            if (id == -1) {
+                return -1;
+            }
+        }
+        token = strtok(NULL, "/");
+    }
+    return id;
+}
+
+// Works out where a cp/mv destination points.
+// - If it names an existing directory, the item goes inside it under src_name.
+// - Otherwise the last component is the new name and everything before it
+//   must be an existing directory.
+// Fills parent_out/name_out and returns true on success.
+bool resolve_destination(const char *destination, const char *src_name,
+                         int *parent_out, char *name_out) {
+    int dest_id = resolve_path(destination);
+    if (dest_id != -1 && vfs_table[dest_id].type == TYPE_DIR) {
+        *parent_out = dest_id;
+        strcpy(name_out, src_name);
+        return true;
+    }
+
+    const char *slash = strrchr(destination, '/');
+    if (slash == NULL) {
+        // plain name: goes in the current directory
+        *parent_out = current_dir_id;
+        strncpy(name_out, destination, MAX_NAME_LEN - 1);
+        name_out[MAX_NAME_LEN - 1] = '\0';
+        return is_valid_name(destination) && strlen(destination) < MAX_NAME_LEN;
+    }
+
+    // split "parent/path/name" into its parent path and final name
+    char parent_path[MAX_PATH_LEN];
+    size_t parent_len = (size_t)(slash - destination);
+    if (parent_len >= MAX_PATH_LEN) {
+        return false;
+    }
+    if (parent_len == 0) {
+        strcpy(parent_path, "/"); // e.g. "/name"
+    } else {
+        memcpy(parent_path, destination, parent_len);
+        parent_path[parent_len] = '\0';
+    }
+
+    const char *last = slash + 1;
+    if (!is_valid_name(last)) {
+        return false; // also catches a trailing '/' on a non-existent dir
+    }
+
+    int parent_id = resolve_path(parent_path);
+    if (parent_id == -1 || vfs_table[parent_id].type != TYPE_DIR) {
+        return false;
+    }
+
+    *parent_out = parent_id;
+    strcpy(name_out, last);
+    return true;
+}
+
 // builds the absolute path of a directory into out
 void get_path(int dir_id, char *out, size_t out_size) {
     if (dir_id == 0) {
@@ -279,7 +359,7 @@ void cmd_read(const char *name){
 }
 
 void cmd_cp(const char *source, const char *destination){
-    int src_id = find_entry_in_dir(current_dir_id, source);
+    int src_id = resolve_path(source);
     if (src_id == -1) {
         printf("Error: Source '%s' not found.\n", source);
         return;
@@ -288,19 +368,11 @@ void cmd_cp(const char *source, const char *destination){
         return;
     }
 
-    // by default the copy goes in the current directory under the new name
-    int dest_parent = current_dir_id;
-    const char *dest_name = destination;
-
-    // if the destination is a directory, copy into it keeping the source's name
-    int dest_id = find_entry_in_dir(current_dir_id, destination);
-    if (dest_id != -1 && vfs_table[dest_id].type == TYPE_DIR) {
-        dest_parent = dest_id;
-        dest_name = source;
-    }
-
-    if (!is_valid_name(dest_name)) {
-        printf("Error: Invalid destination name.\n");
+    int dest_parent;
+    char dest_name[MAX_NAME_LEN];
+    if (!resolve_destination(destination, vfs_table[src_id].name,
+                             &dest_parent, dest_name)) {
+        printf("Error: Invalid destination '%s'.\n", destination);
         return;
     }
     if (find_entry_in_dir(dest_parent, dest_name) != -1) {
@@ -322,6 +394,45 @@ void cmd_cp(const char *source, const char *destination){
     printf("File copied successfully.\n");
 }
 
+void cmd_mv(const char *source, const char *destination){
+    int src_id = resolve_path(source);
+    if (src_id == -1) {
+        printf("Error: Source '%s' not found.\n", source);
+        return;
+    }
+    if (src_id == 0) {
+        printf("Error: Cannot move the root directory.\n");
+        return;
+    }
+
+    int dest_parent;
+    char dest_name[MAX_NAME_LEN];
+    if (!resolve_destination(destination, vfs_table[src_id].name,
+                             &dest_parent, dest_name)) {
+        printf("Error: Invalid destination '%s'.\n", destination);
+        return;
+    }
+
+    // a directory can't be moved into itself or anything underneath it
+    for (int id = dest_parent; ; id = vfs_table[id].parent_id) {
+        if (id == src_id) {
+            printf("Error: Cannot move a directory into itself.\n");
+            return;
+        }
+        if (id == 0) break;
+    }
+
+    if (find_entry_in_dir(dest_parent, dest_name) != -1) {
+        printf("Error: Destination '%s' already exists.\n", dest_name);
+        return;
+    }
+
+    vfs_table[src_id].parent_id = dest_parent;
+    strcpy(vfs_table[src_id].name, dest_name);
+
+    printf("Moved successfully.\n");
+}
+
 void cmd_rm(const char *name){
     int id = find_entry_in_dir(current_dir_id, name);
     if(id == -1) {
@@ -329,8 +440,19 @@ void cmd_rm(const char *name){
         return;
     }
 
-    vfs_table[id].type = TYPE_UNUSED;
-    printf("% removed succesfully.\n", name);
+    if (vfs_table[id].type == TYPE_DIR) {
+        // a directory can only be removed if nothing lists it as a parent
+        for (int i = 1; i < MAX_ENTRIES; i++) {
+            if (vfs_table[i].type != TYPE_UNUSED && vfs_table[i].parent_id == id) {
+                printf("Error: Directory '%s' is not empty.\n", name);
+                return;
+            }
+        }
+    }
+
+    // wipe the slot so a reused entry doesn't inherit old data
+    memset(&vfs_table[id], 0, sizeof(VFSEntry));
+    printf("'%s' removed successfully.\n", name);
 }
 
 #define MAX_ARGS 16
@@ -381,6 +503,16 @@ int main(void) {
             break;
         }
 
+        // No newline means the line didn't fit in the buffer: throw away the
+        // rest of it so it doesn't get run as a second command
+        if (strchr(command, '\n') == NULL && !feof(stdin)) {
+            int c;
+            while ((c = getchar()) != '\n' && c != EOF) {}
+            printf("Error: Command too long (max %zu characters).\n",
+                   sizeof(command) - 2);
+            continue;
+        }
+
         // Remove trailing newline
         command[strcspn(command, "\n")] = 0;
 
@@ -419,6 +551,7 @@ int main(void) {
             }
         } else if (strcmp(cmd, "exit") == 0) {
             exit = 1;
+            printf("Saving... \n");
         } else if (strcmp(cmd, "pwd") == 0) {
             cmd_pwd();
         } else if (strcmp(cmd, "write") == 0) {
@@ -448,6 +581,18 @@ int main(void) {
         } else if (strcmp(cmd, "clear") == 0) {
             init_vfs();
             printf("Disc cleared. \n");
+        } else if (strcmp(cmd, "mv") == 0) {
+            if (argc != 3) {
+                printf("Error: 'mv' requires a source and destination argument.\n");
+            } else {
+                cmd_mv(arg, argv[2]);
+            } 
+        } else if (strcmp(cmd, "rm") == 0){
+            if (arg != NULL) {
+                cmd_rm(arg);
+            } else {
+                printf("Error: 'rm' requires a name argument.\n");
+            }
         } else {
             printf("Error: Unknown command '%s'.\n", cmd);
         }
