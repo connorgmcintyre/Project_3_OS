@@ -235,6 +235,63 @@ void cmd_write(const char *name, const char *data){
     return;
 }
 
+void cmd_read(const char *name){
+    int i = find_entry_in_dir(current_dir_id, name);
+    if (i == -1) {
+        printf("Error: File '%s' not found.\n", name);
+        return;
+    } else if (vfs_table[i].type != TYPE_FILE){
+        printf("Error: '%s' is not a file.\n", name);
+        return;
+    }
+    printf("%s\n", vfs_table[i].data);
+    return;
+}
+
+void cmd_cp(const char *source, const char *destination){
+    int src_id = find_entry_in_dir(current_dir_id, source);
+    if (src_id == -1) {
+        printf("Error: Source '%s' not found.\n", source);
+        return;
+    } else if (vfs_table[src_id].type != TYPE_FILE){
+        printf("Error: '%s' is not a file.\n", source);
+        return;
+    }
+
+    // by default the copy goes in the current directory under the new name
+    int dest_parent = current_dir_id;
+    const char *dest_name = destination;
+
+    // if the destination is a directory, copy into it keeping the source's name
+    int dest_id = find_entry_in_dir(current_dir_id, destination);
+    if (dest_id != -1 && vfs_table[dest_id].type == TYPE_DIR) {
+        dest_parent = dest_id;
+        dest_name = source;
+    }
+
+    if (!is_valid_name(dest_name)) {
+        printf("Error: Invalid destination name.\n");
+        return;
+    }
+    if (find_entry_in_dir(dest_parent, dest_name) != -1) {
+        printf("Error: Destination '%s' already exists.\n", dest_name);
+        return;
+    }
+
+    int free_id = find_free_entry();
+    if (free_id == -1) {
+        printf("Error: Disk Full\n");
+        return;
+    }
+
+    vfs_table[free_id] = vfs_table[src_id];
+    vfs_table[free_id].id = free_id;
+    vfs_table[free_id].parent_id = dest_parent;
+    strcpy(vfs_table[free_id].name, dest_name);
+
+    printf("File copied successfully.\n");
+}
+
 void cmd_rm(const char *name){
 
 }
@@ -319,7 +376,7 @@ int main(void) {
             if (arg != NULL) {
                 cmd_cd(arg);
             } else {
-                cmd_cd("/");
+                cmd_cd("/"); //if you know, you know
             }
         } else if (strcmp(cmd, "exit") == 0) {
             exit = 1;
@@ -336,6 +393,18 @@ int main(void) {
                     strncat(data, argv[i], sizeof(data) - strlen(data) - 1);
                 }
                 cmd_write(arg, data);
+            }
+        } else if (strcmp(cmd, "read") == 0) {
+            if (arg != NULL) {
+                cmd_read(arg);
+            } else {
+                printf("Error: 'read' requires a name argument.\n");
+            }
+        } else if (strcmp(cmd, "cp") == 0) {
+            if (argc != 3) {
+                printf("Error: 'cp' requires a source and destination argument.\n");        
+            } else {
+                cmd_cp(arg, argv[2]);
             }
         } else {
             printf("Error: Unknown command '%s'.\n", cmd);
